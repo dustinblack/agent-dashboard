@@ -12,6 +12,7 @@ import {
   RefreshCw,
 } from 'lucide-react';
 import '@xterm/xterm/css/xterm.css';
+import { createOutputFlusher } from '../lib/outputFlusher';
 import type { AgentDetail, Agent, ToolInfo } from '../api';
 import {
   getAgentDetails,
@@ -333,12 +334,20 @@ const Terminal: React.FC<TerminalProps> = ({ agentId, onClose }) => {
     const onVisibilityChange = () => {
       if (!document.hidden) {
         requestAnimationFrame(performFit);
+      } else {
+        // Switch any pending frame-scheduled flush to a
+        // timer — rAF will never fire while hidden.
+        outputFlusher.onHidden();
       }
     };
     document.addEventListener('visibilitychange', onVisibilityChange);
-    window.addEventListener('focus', () => {
+    // Named so it can be removed in cleanup — an anonymous
+    // listener here leaked the entire terminal closure on
+    // every remount (issue #75).
+    const onWindowFocus = () => {
       requestAnimationFrame(performFit);
-    });
+    };
+    window.addEventListener('focus', onWindowFocus);
 
     let resizeObserver: ResizeObserver | null = null;
     if (terminalRef.current) {
@@ -444,18 +453,26 @@ const Terminal: React.FC<TerminalProps> = ({ agentId, onClose }) => {
     // --- Output batching ---
     // Buffer rapid successive terminal_output events and
     // flush them in a single term.write() per animation
-    // frame. Uses the write callback so xterm signals
-    // when processing is complete.
-    let outputBuffer = '';
-    let rafId: number | null = null;
-    const flushOutput = () => {
-      rafId = null;
-      if (outputBuffer) {
-        const chunk = outputBuffer;
-        outputBuffer = '';
-        term.write(chunk);
-      }
-    };
+    // frame. The flusher enforces two bounds that a plain
+    // string + rAF loop does not (issue #75):
+    //
+    // 1. Memory: requestAnimationFrame never fires while
+    //    the window is hidden, so a naive buffer grows
+    //    without limit in backgrounded terminal popups. The
+    //    flusher drains on a timer while hidden and caps
+    //    the buffer at 1 MB (forced synchronous flush).
+    // 2. Latency: term.write() is called with a completion
+    //    callback, and the next flush is only scheduled
+    //    after xterm finishes processing the previous
+    //    chunk. Without this, xterm's internal write
+    //    backlog grows without bound under fast producers
+    //    and keystroke echo queues behind it.
+    const outputFlusher = createOutputFlusher({
+      maxBufferedChars: 1024 * 1024,
+      hiddenFlushMs: 150,
+      isHidden: () => document.hidden,
+      write: (chunk, onDone) => term.write(chunk, onDone),
+    });
 
     // Buffer history chunks and write them all at once on
     // history_complete to avoid per-chunk scroll jumping
@@ -541,11 +558,9 @@ const Terminal: React.FC<TerminalProps> = ({ agentId, onClose }) => {
         // Collect history chunks for batched write
         historyBuffer.push(data.output);
       } else {
-        // Buffer live output and flush per animation frame
-        outputBuffer += data.output;
-        if (rafId === null) {
-          rafId = requestAnimationFrame(flushOutput);
-        }
+        // Buffer live output; the flusher handles pacing,
+        // hidden-window draining, and the size cap.
+        outputFlusher.push(data.output);
       }
     });
 
@@ -594,6 +609,9 @@ const Terminal: React.FC<TerminalProps> = ({ agentId, onClose }) => {
         if (Date.now() - replayEndTime < 500) return;
         const filtered = data.replace(TERM_RESPONSES, '');
         if (filtered) {
+          // Gate on connection — socket.io-client otherwise
+          // queues emits in memory while disconnected.
+          if (!socket.connected) return;
           socket.emit('terminal_input', {
             target_sid: agentId,
             input: filtered,
@@ -604,10 +622,11 @@ const Terminal: React.FC<TerminalProps> = ({ agentId, onClose }) => {
 
     return () => {
       window.removeEventListener('resize', debouncedFit);
+      window.removeEventListener('focus', onWindowFocus);
       document.removeEventListener('visibilitychange', onVisibilityChange);
       if (resizeTimer) clearTimeout(resizeTimer);
-      if (rafId !== null) cancelAnimationFrame(rafId);
       if (historyTimeoutRef.current) clearTimeout(historyTimeoutRef.current);
+      outputFlusher.dispose();
       resizeObserver?.disconnect();
       if (screenEl) {
         screenEl.removeEventListener('touchstart', onTouchStart);
